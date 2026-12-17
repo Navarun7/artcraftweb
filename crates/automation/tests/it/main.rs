@@ -34,4 +34,5 @@ mod sign_certify_first;
 mod suggest_outline;
 mod text_copy;
 mod timesheet_compat;
+mod unembed_fonts;
 mod unreadable_objects;

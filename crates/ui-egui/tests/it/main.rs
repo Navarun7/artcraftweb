@@ -65,6 +65,7 @@ mod object_selection;
 mod ocr;
 mod open_action;
 mod optimize;
+mod optimize_unembed;
 mod organize_drag;
 mod page_view;
 mod pageboxes;
