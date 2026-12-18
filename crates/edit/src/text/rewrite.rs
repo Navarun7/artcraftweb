@@ -44,6 +44,74 @@ fn refuse_clipping_text(lines: &[TextLine], dropped: &std::collections::HashSet<
     Ok(())
 }
 
+/// Keeps the text after an edited span at the x it was drawn at: shows `new` as a `TJ` array
+/// whose adjustment cancels the width the edit added or removed. `None` when nothing changed,
+/// when the font cannot encode the text, or when the new text would run into the text after it,
+/// so the caller falls back to a plain show (and the following text moves with it).
+fn anchor_show(metrics: &Metrics, old: &str, new: &str, size: f64, space: f64, char_spacing: f64, word_spacing: f64) -> Option<Op> {
+    // Trailing spaces draw nothing: compare without them, but keep them in the text we write.
+    let bytes = metrics.encode(new)?;
+    let width = |text: &str| source_width(metrics, text, size, space, char_spacing, word_spacing);
+    let old_chars: Vec<char> = old.trim_end().chars().collect();
+    let new_chars: Vec<char> = new.trim_end().chars().collect();
+    let prefix = old_chars.iter().zip(&new_chars).take_while(|(a, b)| a == b).count();
+    let limit = old_chars.len().min(new_chars.len()).saturating_sub(prefix);
+    let suffix = old_chars.iter().rev().zip(new_chars.iter().rev()).take(limit).take_while(|(a, b)| a == b).count();
+    let mut split = new_chars.len() - suffix;
+    let old_mid: String = old_chars[prefix..old_chars.len() - suffix].iter().collect();
+    let new_mid: String = new_chars[prefix..split].iter().collect();
+    // A word the font cannot encode has no width to read: refuse rather than guess.
+    if metrics.encode(&old_mid).is_none() || metrics.encode(&new_mid).is_none() {
+        return None;
+    }
+    let delta = width(&new_mid) - width(&old_mid);
+    if delta.abs() < 1e-6 {
+        return None;
+    }
+    // Move the split forward to the first column boundary whose own gap can absorb the whole
+    // change: earlier gaps do not help, since the words between them move with the edit. Inside
+    // a word the adjustment would read as a space when the text is extracted, so the boundary
+    // is always the start of a word.
+    let mut at = split;
+    let mut found = false;
+    while at < new_chars.len() {
+        if new_chars[at] == ' ' {
+            let run: String = new_chars[at..].iter().take_while(|c| **c == ' ').collect();
+            let len = run.chars().count();
+            at += len;
+            // One space is ordinary word spacing; a column gap is wider.
+            if len >= 2 && width(&run) >= delta.abs() - 1e-6 {
+                found = true;
+                break;
+            }
+        } else {
+            at += 1;
+        }
+    }
+    if !found || at >= new_chars.len() {
+        return None;
+    }
+    split = at;
+    let codes = metrics.codes(&bytes);
+    let split_codes = metrics.codes(&metrics.encode(&new_chars[..split].iter().collect::<String>())?).len();
+    if split_codes == 0 || split_codes >= codes.len() {
+        return None;
+    }
+    let at: usize = codes.iter().take(split_codes).map(|(_, len)| *len).sum();
+    let kern = delta * 1000.0 / size;
+    if !kern.is_finite() {
+        return None;
+    }
+    Some(Op::new(
+        "TJ",
+        vec![Object::Array(vec![
+            Object::String(PdfString::literal(bytes[..at].to_vec())),
+            pdfcraft_content::num(kern),
+            Object::String(PdfString::literal(bytes[at..].to_vec())),
+        ])],
+    ))
+}
+
 /// [`replace_line`] with the most unique characters one generated font may hold (tests lower it).
 pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usize, text: &str, max_glyphs: usize) -> Result<LineEdit, EditError> {
     let text = text.replace(row_break, " ");
@@ -75,14 +143,19 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
     // ' and " also move to the next line (and " sets the spacing); keep that.
     replacement.extend(ops.get(first).map(show_side_effects).unwrap_or_default());
     match reused {
-        Some(metrics) => replacement.extend(source_show(
-            metrics,
-            &shown,
-            target.origin.state.font.as_ref().map_or(target.size, |(_, size)| *size),
-            source_space(doc, &fonts_res, metrics),
-            target.origin.state.char_spacing,
-            target.origin.state.word_spacing,
-        )?),
+        Some(metrics) => {
+            let size = target.origin.state.font.as_ref().map_or(target.size, |(_, size)| *size);
+            let space = source_space(doc, &fonts_res, metrics);
+            let anchored = (shown == text)
+                .then(|| anchor_show(metrics, &target.text, &shown, size, space, target.origin.state.char_spacing, target.origin.state.word_spacing))
+                .flatten();
+            match anchored {
+                Some(op) => replacement.push(op),
+                None => {
+                    replacement.extend(source_show(metrics, &shown, size, space, target.origin.state.char_spacing, target.origin.state.word_spacing)?)
+                }
+            }
+        }
         None => {
             let fallback_shown = crate::bidi::to_visual(&text);
             if needs_type3(&text) {
@@ -787,6 +860,8 @@ impl Alignment {
 /// Everything the wrapped lines of one paragraph are written with.
 struct LineWriter<'a> {
     source_name: &'a str,
+    /// The paragraph's rows as they were, for keeping columns after an edited span.
+    old_rows: Vec<String>,
     partial_chars: Option<&'a HashSet<char>>,
     advance: &'a Advance<'a>,
     alignment: Alignment,
@@ -805,6 +880,10 @@ struct LineWriter<'a> {
     char_spacing: f64,
     lead: f64,
     shear: f64,
+    /// The paragraph is underlined: its underline is measured from the unanchored width.
+    underline: bool,
+    /// The draft has as many hard rows as the source, so row `i` is source row `i`.
+    rows_match: bool,
 }
 
 /// Where a wrapped line stands in its paragraph.
@@ -815,6 +894,8 @@ struct LineRow {
     /// The gap before the line, beyond the line step: set only on a paragraph's first line after
     /// the first (see [`paragraph_gaps`]).
     gap: f64,
+    /// The line is one chunk of a wrapped row (either side of the wrap).
+    split: bool,
 }
 
 /// What carries over from one line to the next.
@@ -920,12 +1001,41 @@ impl LineWriter<'_> {
             let indic_line = if metrics.visual_order { crate::indic::to_visual(&visual) } else { visual };
             ops.extend(source_show(metrics, &indic_line, self.size, self.space, self.char_spacing, tw + stretch)?);
         } else {
-            // Stretched without word spacing: shown up to and including each space, then moved on.
-            let pieces: Vec<&str> = if stretch > 0.0 { visual.split_inclusive(' ').collect() } else { vec![visual.as_str()] };
-            for piece in pieces {
-                self.show_piece(piece, line, tw, cursor, ops)?;
-                if stretch > 0.0 && piece.ends_with(' ') {
-                    ops.push(Op::new("TJ", vec![Object::Array(vec![n(-1000.0 * stretch / self.size)])]));
+            let anchored = self
+                .source
+                .filter(|m| {
+                    self.partial_chars.is_none()
+                        && !soft
+                        && tw == 0.0
+                        && stretch == 0.0
+                        && !m.visual_order
+                        && line_align.is_none()
+                        && !self.underline
+                        && self.rows_match
+                        // A wrapped row is written in chunks; one chunk is not the row.
+                        && !pos.split
+                })
+                .and_then(|metrics| {
+                    let old = self.old_rows.get(row)?;
+                    anchor_show(metrics, old.trim_end(), visual.trim_end(), self.size, self.space, self.char_spacing, 0.0)
+                });
+            match anchored {
+                Some(op) => {
+                    if cursor.shown_font != self.source_name {
+                        ops.push(Op::new("Tf", vec![Object::name(self.source_name), n(self.size)]));
+                        cursor.shown_font = self.source_name.to_owned();
+                    }
+                    ops.push(op);
+                }
+                None => {
+                    // Stretched without word spacing: shown up to and including each space, then moved on.
+                    let pieces: Vec<&str> = if stretch > 0.0 { visual.split_inclusive(' ').collect() } else { vec![visual.as_str()] };
+                    for piece in pieces {
+                        self.show_piece(piece, line, tw, cursor, ops)?;
+                        if stretch > 0.0 && piece.ends_with(' ') {
+                            ops.push(Op::new("TJ", vec![Object::Array(vec![n(-1000.0 * stretch / self.size)])]));
+                        }
+                    }
                 }
             }
         }
@@ -986,7 +1096,9 @@ impl LineWriter<'_> {
                 // Every line but the last is justified: a line break in the draft separates the rows
                 // of one paragraph, as the paragraph editor sends them, not paragraphs.
                 let last = i + 1 >= wrapped.len();
-                let pos = LineRow { last, gap: gaps.get(i).copied().unwrap_or(0.0) };
+                // The first chunk of a wrapped row is hard too: neither is the whole row.
+                let split = *soft || wrapped.get(i + 1).is_some_and(|(_, next, _)| *next);
+                let pos = LineRow { last, gap: gaps.get(i).copied().unwrap_or(0.0), split };
                 self.write_line(i, line, (row, *soft, *gap), pos, cursor, ops)
             })
             .collect()
@@ -1289,6 +1401,7 @@ pub(crate) fn rewrite_block_from(
     };
     let writer = LineWriter {
         source_name: &font_name,
+        old_rows: b.editor_text.split('\n').map(str::to_owned).collect(),
         partial_chars: partial_reuse.then_some(&source_chars),
         advance: &advance,
         alignment: Alignment { width, k, anchored_right, right_edge, rtl },
@@ -1305,6 +1418,9 @@ pub(crate) fn rewrite_block_from(
         char_spacing: o_state.char_spacing,
         lead,
         shear: line_shear(tm, emit.ctm),
+        underline: style.underline == Some(true),
+        // A deleted or added row would pair a draft row with another source row.
+        rows_match: wrapped.iter().filter(|(_, soft, _)| !*soft).count() == b.rows.len(),
     };
     let at = if split { start } else { emit.bt_op };
     // Revealed OCR text that something is painted over goes on top of the page, where it starts
