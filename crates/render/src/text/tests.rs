@@ -1813,6 +1813,89 @@ fn runs_on_one_baseline_read_as_one_line_in_any_drawing_order() {
     assert_eq!(layout(v).plain_text().lines().count(), 2);
 }
 
+/// A justified line with a word gap of three heights or more (a `TJ` adjustment, or a new text matrix) keeps the words
+/// after the gap on its line, in a paragraph of several lines: they are not read after the whole paragraph.
+#[test]
+fn a_wide_word_gap_in_a_justified_paragraph_keeps_the_line_whole() {
+    for gap in [30, 40, 60, 75] {
+        let page = format!(
+            "BT /F1 10 Tf 24 250 Td (Die Rechtschreibreform ist nicht neu) Tj ET\n\
+             BT /F1 10 Tf 24 238 Td [(veraenderte) {} (zahlreiche Silbentrennungen)] TJ ET\n\
+             BT /F1 10 Tf 24 226 Td (Beim Wort Testlauf wird) Tj ET\n\
+             BT /F1 10 Tf 24 214 Td (der Rest gelesen) Tj ET\n",
+            -gap * 100
+        );
+        let text = marked_text(&marked_pages(&[&page]), 0).plain_text();
+        let line = text.lines().position(|l| l.contains("veraenderte"));
+        assert_eq!(line, text.lines().position(|l| l.contains("zahlreiche")), "{gap} pt gap:\n{text}");
+        assert_eq!(text.lines().count(), 4, "{gap} pt gap:\n{text}");
+    }
+    // A second piece placed by a new text matrix.
+    for gap in [40.0, 45.0] {
+        let page = format!(
+            "BT /F1 10 Tf 24 238 Td (veraenderte) Tj 1 0 0 1 {} 238 Tm (zahlreiche Silbentrennungen) Tj ET\nBT /F1 10 Tf 24 226 Td (Beim Wort Testlauf wird nun) Tj ET\n",
+            24.0 + 46.7 + gap
+        );
+        let text = marked_text(&marked_pages(&[&page]), 0).plain_text();
+        assert_eq!(text.lines().next(), Some("veraenderte zahlreiche Silbentrennungen"), "{gap} pt gap:\n{text}");
+    }
+    // Single-letter cells drawn that far apart are still two words.
+    let page = "BT /F1 10 Tf 24 250 Td (Die Rechtschreibreform ist nicht neu) Tj ET\n\
+                BT /F1 10 Tf 24 238 Td (A) Tj ET\nBT /F1 10 Tf 62 238 Td (B) Tj ET\n\
+                BT /F1 10 Tf 24 226 Td (Beim Wort Testlauf wird) Tj ET\n";
+    assert_eq!(marked_text(&marked_pages(&[page]), 0).plain_text().lines().nth(1), Some("A B"));
+}
+
+/// Two columns of several lines with a gutter of four heights, drawn row by row or one after the other, read one
+/// column after the other: the gutter is not a word gap, though the lines of a row share a baseline.
+#[test]
+fn a_gutter_between_two_columns_is_not_a_word_gap() {
+    let rows = ["one alpha beta", "two gamma delta", "three epsilon zeta", "four eta theta"];
+    let draw = |x: f32, y: f32, s: &str| format!("BT /F1 10 Tf {x} {y} Td ({s}) Tj ET\n");
+    let (left, right) = (24.0, 24.0 + 90.0 + 40.0);
+    let by_row: String = rows
+        .iter()
+        .enumerate()
+        .map(|(k, r)| draw(left, 250.0 - 12.0 * k as f32, &format!("L{r}")) + &draw(right, 250.0 - 12.0 * k as f32, &format!("R{r}")))
+        .collect();
+    let by_column: String = ["L", "R"]
+        .iter()
+        .flat_map(|c| rows.iter().enumerate().map(move |(k, r)| (c, k, r)))
+        .map(|(c, k, r)| draw(if *c == "L" { left } else { right }, 250.0 - 12.0 * k as f32, &format!("{c}{r}")))
+        .collect();
+    for (order, page) in [("by row", by_row), ("by column", by_column)] {
+        let text = marked_text(&marked_pages(&[&page]), 0).plain_text();
+        assert_eq!(text.lines().count(), 8, "{order}:\n{text}");
+        assert!(text.lines().all(|l| !(l.contains('L') && l.contains('R'))), "{order}:\n{text}");
+    }
+}
+
+/// The work [`gap_is_crossed`] spends is counted, and the check gives up (false, as before it existed) when the page's
+/// budget is gone: a long line over thousands of words that are far apart must not make every pair of the row scan it.
+#[test]
+fn crossing_check_work_is_bounded_on_hostile_pages() {
+    use super::order::{CROSSING_WORK, Run, Seg, gap_is_crossed};
+    let seg = |start: usize, g: &TextGlyph| Seg::new(Run { start, end: start + 1 }, g.rect, 10.0, g.rect[2]);
+    let glyphs = [g("x", 0.0, 114.0, 1000.0), g("a", 100.0, 100.0, 105.0), g("b", 160.0, 100.0, 165.0)];
+    let segs: Vec<Seg> = glyphs.iter().enumerate().map(|(i, g)| seg(i, g)).collect();
+    let refs: Vec<&TextGlyph> = glyphs.iter().collect();
+    let mut work = CROSSING_WORK;
+    assert!(gap_is_crossed(&segs, &refs, 1, 2, &mut work), "the long line above is drawn across the gap");
+    assert!(work < CROSSING_WORK, "the scan is counted");
+    let mut work = segs.len() - 1;
+    assert!(!gap_is_crossed(&segs, &refs, 1, 2, &mut work), "no budget left: the old behaviour");
+    assert_eq!(work, segs.len() - 1, "nothing is spent past the budget");
+
+    // A long line of 35,000 glyphs over 3,000 words 70 pt apart: each pair would sum the whole line.
+    const WORDS: usize = 3000;
+    let mut v: Vec<TextGlyph> = (0..WORDS * 70 / 6).map(|i| g("x", i as f32 * 6.0, 114.0, i as f32 * 6.0 + 5.0)).collect();
+    v.extend((0..WORDS).map(|i| g("a", 10.0 + i as f32 * 70.0, 100.0, 15.0 + i as f32 * 70.0)));
+    let started = std::time::Instant::now();
+    let text = layout(v).plain_text();
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "took {:?}", started.elapsed());
+    assert_eq!(text.matches('a').count(), WORDS, "every word is kept");
+}
+
 /// A page of fourteen labelled rows, each a case of text copy: a `/fi` glyph by name, a ToUnicode map, an
 /// `/ActualText` span, word gaps by `TJ` and `Td`, a hyphen at a line end, two columns, words drawn out of order,
 /// fake bold, invisible text, letter spacing and a line turned upwards.

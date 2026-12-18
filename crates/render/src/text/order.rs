@@ -1000,3 +1000,49 @@ pub(super) fn same_line(p: &Seg, s: &Seg) -> bool {
     let gap = s.bbox[0] - p.bbox[2];
     (baseline(p) - baseline(s)).abs() < 0.2 * h && gap > -WORD_GAP * h && gap < SAME_LINE_GAP * p.h.max(s.h)
 }
+
+/// Most distance between a glyph and the one drawn next, in heights of the smaller, that still continues the same run
+/// of a line. Words further apart are two runs, and always have a space between them: the line's typical letter gap
+/// cannot hide it, as it does for a line of single-letter cells.
+pub(super) const RUN_GAP: f32 = 3.0;
+
+/// Work [`gap_is_crossed`] may spend in one [`arrange`](super::layout) call, counted in segments scanned plus glyphs
+/// summed by [`Seg::covered`]. A scan costs about a nanosecond a unit, so this is a few milliseconds a page, far more
+/// than the justified lines and gutters of a real page need. Once spent it answers false, which is how the merge
+/// behaved before the check existed, so a hostile page (thousands of wide-gap words under one long line) costs a
+/// constant on top of the old pairwise loop.
+pub(super) const CROSSING_WORK: usize = 4_000_000;
+
+/// Whether `segs[s]` is the rest of the line of `segs[p]` after a word gap wider than the runs of one line allow
+/// (a justified line, or a `TJ` adjustment or new text matrix drawn out as far): [`same_line`] holds, and a line next
+/// to them (no further above or below than a block's line gap) reaches past both ends of the gap and has text over
+/// most of its middle half. A gutter between columns is empty on every line, and a table's cells leave it empty too, so
+/// they keep the reading order of their blocks. So does a column whose line above ends in the gap, and a wide label
+/// that has a gap of its own between the cells.
+/// `glyphs` is the list the segments' runs index into; `work` is what is left of the page's [`CROSSING_WORK`].
+pub(super) fn gap_is_crossed(segs: &[Seg], glyphs: &[&TextGlyph], p: usize, s: usize, work: &mut usize) -> bool {
+    let (Some(sp), Some(ss)) = (segs.get(p), segs.get(s)) else { return false };
+    let (left, right) = (sp.bbox[2], ss.bbox[0]);
+    if right <= left || !same_line(sp, ss) || *work < segs.len() {
+        return false;
+    }
+    *work -= segs.len();
+    let (x0, x1) = (left + (right - left) * 0.25, right - (right - left) * 0.25);
+    let (h, top, bottom) = (sp.h.max(ss.h), sp.bbox[1].min(ss.bbox[1]), sp.bbox[3].max(ss.bbox[3]));
+    segs.iter().enumerate().any(|(c, sc)| {
+        // Geometry first; the glyph sum, last, is paid only by a segment that reaches across the gap.
+        c != p
+            && c != s
+            && sc.bbox[0] < left
+            && sc.bbox[2] > right
+            && sc.bbox[3] > top - h * 1.1
+            && sc.bbox[1] < bottom + h * 1.1
+            && sc.barcode == sp.barcode
+            && (sc.cy() - sp.cy()).abs() >= sp.h.min(ss.h) * 0.5
+            && {
+                let glyphs_summed = sc.runs().map(Run::len).sum::<usize>();
+                *work = work.saturating_sub(glyphs_summed);
+                *work > 0 && sc.covered(glyphs, x0, x1) > (x1 - x0) * 0.5
+            }
+    })
+}

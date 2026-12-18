@@ -1,7 +1,7 @@
 use super::device::{DIRECTION_TOLERANCE, Drawn, WORD_GAP};
 use super::order::{
-    NONE, REDRAW_CANDIDATES, Run, SAME_LINE_GAP, Scratch, Seg, fingerprint, ink_of, is_script_on, mark_barcode_rows, measure_cluster_gaps,
-    place_glyphs, redraws, restarts_run, reverse_rtl, same_line,
+    CROSSING_WORK, NONE, REDRAW_CANDIDATES, RUN_GAP, Run, SAME_LINE_GAP, Scratch, Seg, fingerprint, gap_is_crossed, ink_of, is_script_on,
+    mark_barcode_rows, measure_cluster_gaps, place_glyphs, redraws, restarts_run, reverse_rtl, same_line,
 };
 use super::{HashMap, PageText, TextGlyph};
 
@@ -362,8 +362,8 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
             // A sub- or superscript is a smaller glyph on a shifted baseline: its em box centre sits off the line by
             // more than half its own height, but by less than half the height of the full-size glyph beside it.
             let centre_limit = if gap.abs() < ph { height(p).max(hi) * 0.5 } else { ph * 0.5 };
-            let same_line = ((cy(i) - cy(p)).abs() < centre_limit && gap < ph * 3.0)
-                || ((cy(i) - s.cy()).abs() < sh * 0.3 && (s.h / hi - 1.0).abs() < 0.35 && gap < sh * 3.0);
+            let same_line = ((cy(i) - cy(p)).abs() < centre_limit && gap < ph * RUN_GAP)
+                || ((cy(i) - s.cy()).abs() < sh * 0.3 && (s.h / hi - 1.0).abs() < 0.35 && gap < sh * RUN_GAP);
             let on_seg = gap < s.h * 1.2 && (is_script_on(&s.bbox, s.h, &g, hi) || is_script_on(&g, hi, &s.bbox, s.h));
             (same_line || on_seg) && g[0] > glyphs[p].rect[0] - sh * 2.0
         });
@@ -431,6 +431,7 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
     // Merge same-baseline segments that nearly touch, and a padded cell with the next of its row, then attach any remaining superscript or
     // subscript segments to the closest host line segment they sit on.
     let mut merged = true;
+    let mut crossing_work = CROSSING_WORK;
     while merged {
         merged = false;
         'outer: for a in 0..segs.len() {
@@ -442,7 +443,15 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                 let h = sa.h.min(sb.h);
                 let gap = (sb.bbox[0] - sa.bbox[2]).max(sa.bbox[0] - sb.bbox[2]);
                 let joined = (gap < h * 1.2 || sa.padded_towards(sb, h)) && sa.barcode == sb.barcode;
-                if (sa.cy() - sb.cy()).abs() < h * 0.3 && (sa.h / sb.h - 1.0).abs() < 0.35 && joined {
+                // A word gap of three heights or more, on a line that a neighbouring line is drawn across, is no gutter.
+                // The gap test only skips the call for the many pairs of a long row that are too far apart for it.
+                if (sa.cy() - sb.cy()).abs() < h * 0.3
+                    && (sa.h / sb.h - 1.0).abs() < 0.35
+                    && (joined
+                        || (gap < SAME_LINE_GAP * sa.h.max(sb.h)
+                            && sa.barcode == sb.barcode
+                            && gap_is_crossed(&segs, &glyphs, a, b, &mut crossing_work)))
+                {
                     let sb = segs.remove(b);
                     let a = if b < a { a - 1 } else { a };
                     segs[a].merge(sb);
@@ -660,7 +669,7 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                 let tight_cluster = (loose_sign(pt) || loose_sign(ct)) && gap < h * 0.6;
                 let run_start = sc.breaks.binary_search(&c).is_ok();
                 if let Some(space) = spaces.get_mut(w + 1) {
-                    *space = (gap > pair_threshold || run_start)
+                    *space = (gap > pair_threshold || run_start || gap >= h * RUN_GAP)
                         && !cjk
                         && !tight_cluster
                         && !pt.trim().is_empty()
