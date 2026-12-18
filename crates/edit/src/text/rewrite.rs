@@ -157,7 +157,9 @@ pub(crate) fn replace_line_with_limit(doc: &mut Document, page: usize, line: usi
         Some(metrics) => {
             let size = target.origin.state.font.as_ref().map_or(target.size, |(_, size)| *size);
             let space = source_space(doc, &fonts_res, metrics);
-            let anchored = (shown == text)
+            // Reordered text (bidi or Indic visual order) or a vertical writing mode would put
+            // the adjustment in a different order than the text it compensates.
+            let anchored = (shown == text && !visual_indic && target.upright())
                 .then(|| anchor_show(metrics, &target.text, &shown, size, space, target.origin.state.char_spacing, target.origin.state.word_spacing))
                 .flatten();
             match anchored {
@@ -895,6 +897,8 @@ struct LineWriter<'a> {
     underline: bool,
     /// The draft has as many hard rows as the source, so row `i` is source row `i`.
     rows_match: bool,
+    /// The paragraph runs along the page's x axis (not turned or written vertically).
+    upright: bool,
 }
 
 /// Where a wrapped line stands in its paragraph.
@@ -1025,6 +1029,11 @@ impl LineWriter<'_> {
                         && self.rows_match
                         // A wrapped row is written in chunks; one chunk is not the row.
                         && !pos.split
+                        // Right-to-left text is written in visual order, and a sheared or
+                        // vertical line has no plain horizontal advance to compensate.
+                        && !self.alignment.rtl
+                        && self.shear.abs() < 1e-9
+                        && self.upright
                 })
                 .and_then(|metrics| {
                     let old = self.old_rows.get(row)?;
@@ -1432,6 +1441,7 @@ pub(crate) fn rewrite_block_from(
         underline: style.underline == Some(true),
         // A deleted or added row would pair a draft row with another source row.
         rows_match: wrapped.iter().filter(|(_, soft, _)| !*soft).count() == b.rows.len(),
+        upright,
     };
     let at = if split { start } else { emit.bt_op };
     // Revealed OCR text that something is painted over goes on top of the page, where it starts
