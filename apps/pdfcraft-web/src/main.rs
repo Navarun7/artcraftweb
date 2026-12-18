@@ -138,7 +138,7 @@ fn install_runtime(cc: &eframe::CreationContext<'_>, lang: pdfcraft_ui_egui::i18
     use craft::ui::InstallSpec;
     let ctx = cc.egui_ctx.clone();
     let system = craft::ui::runtime::env::SystemReader::start(move || ctx.request_repaint());
-    let spec = InstallSpec::new(ShellInfo::default(), std::sync::Arc::new(craft::window::system::SystemWindows)).system(system);
+    let spec = InstallSpec::new(ShellInfo::default(), std::sync::Arc::new(craft::window::system::SystemWindows)).system(system).drops_by_reference();
     craft::ui::shell::embed::install(&cc.egui_ctx, spec, &pdfcraft_ui_egui::fonts::ui_fonts(lang))
         .map(drop)
         .map_err(|error| format!("the runtime could not be installed: {error}"))
@@ -206,7 +206,7 @@ mod host {
     /// The app id in the host messages (`pdfcraft:ready`).
     const APP: &str = "pdfcraft";
 
-    /// The name a file gets when the host sent none (the crate says `document` for a blank name).
+    /// The name a file gets when the host sent no usable name.
     const DEFAULT_NAME: &str = "document.pdf";
 
     /// The largest file the host may hand over to open, checked before it is copied (the app's own readers have their own limits).
@@ -239,7 +239,7 @@ mod host {
         pub fn listen(&self, opens: IntakeSender) {
             self.host.listen(move |message| {
                 if let Message::Open { name, data } = message {
-                    queue_open(&name, &data, &opens);
+                    queue_open(name.as_deref().unwrap_or(DEFAULT_NAME), &data, &opens);
                 }
             });
         }
@@ -263,8 +263,8 @@ mod host {
     }
 
     /// The `pdfcraft:open` payload, `{ name, bytes }` where `bytes` holds a PDF: hand it to the
-    /// intake, which wakes the app. The crate has cleaned the name (and cut it to 255
-    /// characters); a blank one comes as `document` and becomes `document.pdf`.
+    /// intake, which wakes the app. The crate has cleaned usable names, and the listener
+    /// supplies `document.pdf` when there was none.
     fn queue_open(name: &str, data: &FileData, opens: &IntakeSender) {
         let name = if name == "document" { DEFAULT_NAME } else { name }.to_string();
         let FileData::Bytes(view) = data else {
