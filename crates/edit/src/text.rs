@@ -131,6 +131,8 @@ pub struct TextLine {
     /// does not require one rendering mode, so a line that starts as ink can continue as a mask;
     /// [`refuse_clipping_text`] reads this rather than the origin's mode alone.
     clips: bool,
+    /// A content-stream path clip (`W` or `W*`) is in force for at least one source run.
+    pub path_clipped: bool,
     /// Why the line can't be edited: its font's writing mode (its CMap's `WMode`) couldn't be read,
     /// so which way its glyphs advance is unknown. The line is listed as horizontal text.
     unreadable_mode: Option<String>,
@@ -251,6 +253,7 @@ mod tests {
             spans: Vec::new(),
             invisible: false,
             clips: false,
+            path_clipped: false,
         }
     }
 
