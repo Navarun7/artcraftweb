@@ -73,14 +73,25 @@ fn anchor_show(metrics: &Metrics, old: &str, new: &str, size: f64, space: f64, c
     // a word the adjustment would read as a space when the text is extracted, so the boundary
     // is always the start of a word.
     let mut at = split;
+    // `split` can fall inside a run of spaces (the common suffix may start at its second
+    // space): back up to the run's start so the gap is measured whole.
+    while at > 0 && new_chars[at - 1] == ' ' {
+        at -= 1;
+    }
     let mut found = false;
     while at < new_chars.len() {
         if new_chars[at] == ' ' {
             let run: String = new_chars[at..].iter().take_while(|c| **c == ' ').collect();
             let len = run.chars().count();
             at += len;
-            // One space is ordinary word spacing; a column gap is wider.
-            if len >= 2 && width(&run) >= delta.abs() - 1e-6 {
+            // The gap must be a column in the source too: a space typed into a sentence is
+            // meant to show, not to be cancelled. Characters from the common suffix stand at
+            // the same place in both texts.
+            let old_at = old_chars.len().checked_sub(new_chars.len() - at);
+            let source_gap = old_at.map_or(0, |i| old_chars.get(..i).map_or(0, |p| p.iter().rev().take_while(|c| **c == ' ').count()));
+            // One space is ordinary word spacing; a column gap is wider. A narrower edit can
+            // always be pushed back right (the gap grows), so only a wider one needs the room.
+            if len >= 2 && source_gap >= 2 && (delta < 0.0 || width(&run) >= delta - 1e-6) {
                 found = true;
                 break;
             }

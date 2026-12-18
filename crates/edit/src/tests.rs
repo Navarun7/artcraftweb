@@ -19276,7 +19276,11 @@ fn census_retains_images_drawn_by_tiling_patterns_with_indirect_types() {
 /// the low-level line rewrite or the paragraph rewrite the UI uses.
 #[test]
 fn editing_a_space_aligned_field_keeps_the_next_column() {
-    let content = "BT /F1 7 Tf 20 700 Td (           ALPHA B            STUDENT NUMBER : 1) Tj ET";
+    // A wider field shrinks the gap, a narrower one grows it: both keep the column.
+    let cases = [
+        ("BT /F1 7 Tf 20 700 Td (           ALPHA B            STUDENT NUMBER : 1) Tj ET", "ALPHA B", "ALPHA B C"),
+        ("BT /F1 7 Tf 20 700 Td (           ALPHA B CDE  STUDENT NUMBER : 1) Tj ET", "ALPHA B CDE", "ALPHA B"),
+    ];
 
     fn word_x(lines: &[TextLine], word: &str) -> f64 {
         for line in lines {
@@ -19288,27 +19292,29 @@ fn editing_a_space_aligned_field_keeps_the_next_column() {
         panic!("{word} not found in {:?}", lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>());
     }
 
-    // Courier is monospaced and Helvetica is not: the anchor has to measure both.
-    for face in ["Courier", "Helvetica"] {
-        for path in ["line", "block"] {
-            let mut doc = text_page(content);
-            let r = pdfcraft_cos::ObjRef::new(5, 0);
-            let mut font = doc.get(r).as_dict().unwrap().clone();
-            font.set(b"BaseFont".to_vec(), pdfcraft_cos::Object::name(face));
-            doc.set(r, pdfcraft_cos::Object::Dict(font));
+    for (content, from, to) in cases {
+        // Courier is monospaced and Helvetica is not: the anchor has to measure both.
+        for face in ["Courier", "Helvetica"] {
+            for path in ["line", "block"] {
+                let mut doc = text_page(content);
+                let r = pdfcraft_cos::ObjRef::new(5, 0);
+                let mut font = doc.get(r).as_dict().unwrap().clone();
+                font.set(b"BaseFont".to_vec(), pdfcraft_cos::Object::name(face));
+                doc.set(r, pdfcraft_cos::Object::Dict(font));
 
-            let before = text::text_lines(&doc, 0).unwrap();
-            let x_before = word_x(&before, "STUDENT");
-            let edited = before[0].text.replace("ALPHA B", "ALPHA B C");
-            match path {
-                "line" => text::replace_line(&mut doc, 0, 0, &edited).unwrap(),
-                _ => text::replace_block(&mut doc, 0, 0, &edited).unwrap(),
-            };
+                let before = text::text_lines(&doc, 0).unwrap();
+                let x_before = word_x(&before, "STUDENT");
+                let edited = before[0].text.replace(from, to);
+                match path {
+                    "line" => text::replace_line(&mut doc, 0, 0, &edited).unwrap(),
+                    _ => text::replace_block(&mut doc, 0, 0, &edited).unwrap(),
+                };
 
-            let reopened = reopen(&doc);
-            let after = text::text_lines(&reopened, 0).unwrap();
-            let x_after = word_x(&after, "STUDENT");
-            assert!((x_after - x_before).abs() < 0.01, "{face}/{path}: STUDENT moved from {x_before} to {x_after}");
+                let reopened = reopen(&doc);
+                let after = text::text_lines(&reopened, 0).unwrap();
+                let x_after = word_x(&after, "STUDENT");
+                assert!((x_after - x_before).abs() < 0.01, "{face}/{path}: {from:?} -> {to:?}: STUDENT moved from {x_before} to {x_after}");
+            }
         }
     }
 }
