@@ -147,7 +147,7 @@ impl PdfCraftApp {
     pub(crate) fn begin_close(&mut self, ctx: &egui::Context, scope: CloseScope, docs: Vec<DocId>) {
         let Some(first) = docs.first().copied() else { return };
         if self.close_guard.as_ref().is_some_and(|g| g.scope() == CloseScope::Quit) {
-            self.session_keeper.quit_cancelled();
+            self.forget_quit_session();
         }
         self.close_guard = Some(CloseGuard::new(scope, docs));
         self.run_guard_step(ctx, GuardStep::Ask(first));
@@ -181,7 +181,7 @@ impl PdfCraftApp {
         if self.hold_for_any_ocr_review() {
             if self.close_guard.as_ref().is_some_and(|g| g.scope() == CloseScope::Quit) {
                 self.close_guard = None;
-                self.session_keeper.quit_cancelled();
+                self.forget_quit_session();
             }
             return CloseDecision::Hold;
         }
@@ -214,6 +214,7 @@ impl PdfCraftApp {
         if scope == CloseScope::Quit && answer != CloseAnswer::Cancel {
             let open = self.open_session();
             self.session_keeper.quit_started(|| open);
+            self.note_quit_start();
         }
         let Some(guard) = self.close_guard.as_mut() else { return };
         let step = if all { guard.answer_all(answer) } else { guard.answer(answer) };
@@ -324,6 +325,9 @@ impl PdfCraftApp {
                 }
                 return;
             }
+            if self.quitting() {
+                self.note_quit_save(doc);
+            }
             self.close_tab(i);
         }
         if !current {
@@ -363,7 +367,7 @@ impl PdfCraftApp {
         if guard.scope() != CloseScope::Quit {
             return;
         }
-        self.session_keeper.quit_cancelled();
+        self.forget_quit_session();
     }
 
     /// Whether leaving would lose work: a document with unsaved changes, or an OCR review not yet
